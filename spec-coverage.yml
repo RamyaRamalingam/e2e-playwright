@@ -1,0 +1,125 @@
+name: Spec ↔ E2E Trace Coverage
+
+# Cross-references OpenSpec requirement/scenario trace IDs from each store repo
+# against Playwright trace tags in this repo. See docs/qe-e2e-contract.md.
+#
+# NOT YET ENABLED FOR AUTOMATIC RUNS — .github/spec-coverage-repos.json has the
+# real store repos (elsevier-bts/webp-site-ecommerce, elsevier-bts/globalstores-magento-core,
+# elsevier-bts/regionalecom-elsevier-regional-hs, elsevier-bts/regionalecom-elsevier-b2b-hs),
+# but two things are still open before this can run unattended:
+#   - This workflow needs a token with read access to those (private) store repos —
+#     the default GITHUB_TOKEN only covers this repo. Add one as the
+#     SPEC_COVERAGE_CHECKOUT_TOKEN secret (a fine-grained PAT, or a GitHub App
+#     installation token) scoped read-only to the four repos above.
+#   - The schedule below is commented out on purpose — confirm cadence
+#     (nightly? on each store's spec merge via repository_dispatch? on-demand
+#     only?) before enabling it. Until then, run it manually via workflow_dispatch.
+
+on:
+  workflow_dispatch:
+    inputs:
+      failOnGap:
+        description: 'Fail the job if a traced spec scenario has no Playwright test (specsWithoutTestCoverage > 0)'
+        required: true
+        type: boolean
+        default: false
+  # schedule:
+  #   - cron: '0 6 * * *'   # nightly, 06:00 UTC — uncomment once cadence is confirmed
+  # repository_dispatch:
+  #   types: [openspec-change-merged]   # alternative: let a store repo trigger this on spec merge
+
+permissions:
+  contents: read
+
+jobs:
+  spec-coverage:
+    name: Cross-reference specs and e2e tests
+    runs-on: elsevier-standard-runners
+    timeout-minutes: 10
+    steps:
+      - name: Checkout this repo
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup Node
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '22'
+
+      - name: Checkout each store repo's openspec/ folder
+        env:
+          GH_TOKEN: ${{ secrets.SPEC_COVERAGE_CHECKOUT_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p store-specs
+          stores=$(jq -c '.stores[]' .github/spec-coverage-repos.json)
+          while IFS= read -r store; do
+            name=$(echo "$store" | jq -r '.name')
+            repo=$(echo "$store" | jq -r '.repo')
+            ref=$(echo "$store" | jq -r '.ref')
+            openspecPath=$(echo "$store" | jq -r '.openspecPath')
+
+            if [[ "$repo" == REPLACE-ME/* ]]; then
+              echo "::warning::Skipping '$name' — .github/spec-coverage-repos.json still has a REPLACE-ME placeholder for its repo."
+              continue
+            fi
+
+            echo "Checking out $repo@$ref ($openspecPath) as '$name'"
+            dest="store-specs/$name"
+            mkdir -p "$dest"
+            git clone --depth 1 --branch "$ref" --filter=blob:none --sparse \
+              "https://x-access-token:${GH_TOKEN}@github.com/${repo}.git" "$dest"
+            git -C "$dest" sparse-checkout set "$openspecPath"
+          done <<< "$stores"
+
+      - name: Build --store args
+        id: store-args
+        run: |
+          set -euo pipefail
+          args=""
+          stores=$(jq -c '.stores[]' .github/spec-coverage-repos.json)
+          while IFS= read -r store; do
+            name=$(echo "$store" | jq -r '.name')
+            repo=$(echo "$store" | jq -r '.repo')
+            openspecPath=$(echo "$store" | jq -r '.openspecPath')
+            [[ "$repo" == REPLACE-ME/* ]] && continue
+            dir="store-specs/$name/$openspecPath"
+            [[ -d "$dir" ]] || continue
+            args="$args --store $name=$dir"
+          done <<< "$stores"
+          echo "args=$args" >> "$GITHUB_OUTPUT"
+
+      - name: Run spec-normalizer
+        id: normalizer
+        run: |
+          set -euo pipefail
+          if [[ -z "${{ steps.store-args.outputs.args }}" ]]; then
+            echo "::warning::No store repos configured yet — running against the bundled POC fixtures instead."
+            node tools/spec-normalizer.js \
+              --store demo=./tools/__fixtures__/sample-store/openspec \
+              --tests ./tools/__fixtures__/sample-tests \
+              --out ./spec-coverage-report
+          else
+            gate=""
+            if [[ "${{ inputs.failOnGap }}" == "true" ]]; then
+              gate="--gate-missing-tests"
+            fi
+            node tools/spec-normalizer.js \
+              ${{ steps.store-args.outputs.args }} \
+              --tests ./apps \
+              --out ./spec-coverage-report \
+              $gate
+          fi
+
+      - name: Publish report to job summary
+        if: always()
+        run: cat ./spec-coverage-report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload report artifact
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: spec-coverage-report
+          path: |
+            spec-coverage-report.json
+            spec-coverage-report.md
+          retention-days: 30

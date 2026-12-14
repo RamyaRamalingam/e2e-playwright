@@ -1,0 +1,705 @@
+name: Accessibility Tests - Regional - Axe + BrowserStack Scanner
+
+on:
+  workflow_dispatch:
+    inputs:
+      store:
+        description: 'Store home URL to scan'
+        required: true
+        type: choice
+        default: ALL
+        options:
+          - ALL
+          - US
+          - UK
+          - EU
+          - ANZ
+          - MEA
+          - ASIA
+          - FR
+          - DE
+          - SP
+          - IN
+          - JP
+      axeNonStrict:
+        description: 'Do not fail job on axe violations'
+        required: true
+        type: boolean
+        default: true
+      scannerNonStrict:
+        description: 'Do not fail job on BrowserStack scanner violations'
+        required: true
+        type: boolean
+        default: true
+      pa11yNonStrict:
+        description: 'Do not fail job on Pa11y violations'
+        required: true
+        type: boolean
+        default: true
+      lighthouseNonStrict:
+        description: 'Do not fail job on Lighthouse accessibility threshold'
+        required: true
+        type: boolean
+        default: true
+      lighthouseMinScore:
+        description: 'Minimum Lighthouse accessibility score (0-100) when strict'
+        required: true
+        type: number
+        default: 90
+
+permissions:
+  id-token: write
+  contents: read
+  checks: write
+  pull-requests: write
+
+jobs:
+  prepare-matrix:
+    name: Prepare store matrix
+    runs-on:
+      group: elsevier-standard-runners
+    timeout-minutes: 5
+    outputs:
+      targets: ${{ steps.set-targets.outputs.targets }}
+
+    steps:
+      - name: Set selected scanner targets
+        id: set-targets
+        shell: bash
+        run: |
+          selected_store="${{ inputs.store }}"
+
+          case "$selected_store" in
+            US)
+              targets='[{"store":"US","url":"https://www.us.elsevierhealth.com/"}]'
+              ;;
+            UK)
+              targets='[{"store":"UK","url":"https://www.uk.elsevierhealth.com/"}]'
+              ;;
+            EU)
+              targets='[{"store":"EU","url":"https://www.eu.elsevierhealth.com/"}]'
+              ;;
+            ANZ)
+              targets='[{"store":"ANZ","url":"https://www.elsevierhealth.com.au/"}]'
+              ;;
+            MEA)
+              targets='[{"store":"MEA","url":"https://www.mea.elsevierhealth.com/"}]'
+              ;;
+            ASIA)
+              targets='[{"store":"ASIA","url":"https://www.asia.elsevierhealth.com/"}]'
+              ;;
+            FR)
+              targets='[{"store":"FR","url":"https://www.elsevier-masson.fr/"}]'
+              ;;
+            DE)
+              targets='[{"store":"DE","url":"https://shop.elsevier.de/"}]'
+              ;;
+            SP)
+              targets='[{"store":"SP","url":"https://tienda.elsevier.es/"}]'
+              ;;
+            IN)
+              targets='[{"store":"IN","url":"https://shop.elsevier.in/"}]'
+              ;;
+            JP)
+              targets='[{"store":"JP","url":"https://shop.elsevier.jp/"}]'
+              ;;
+            ALL)
+              targets='[
+                {"store":"US","url":"https://www.us.elsevierhealth.com/"},
+                {"store":"UK","url":"https://www.uk.elsevierhealth.com/"},
+                {"store":"EU","url":"https://www.eu.elsevierhealth.com/"},
+                {"store":"ANZ","url":"https://www.elsevierhealth.com.au/"},
+                {"store":"MEA","url":"https://www.mea.elsevierhealth.com/"},
+                {"store":"ASIA","url":"https://www.asia.elsevierhealth.com/"},
+                {"store":"FR","url":"https://www.elsevier-masson.fr/"},
+                {"store":"DE","url":"https://shop.elsevier.de/"},
+                {"store":"SP","url":"https://tienda.elsevier.es/"},
+                {"store":"IN","url":"https://shop.elsevier.in/"},
+                {"store":"JP","url":"https://shop.elsevier.jp/"}
+              ]'
+              ;;
+            *)
+              echo "Unsupported store selection: $selected_store" >&2
+              exit 1
+              ;;
+          esac
+
+          # GITHUB_OUTPUT expects single-line values unless using heredoc syntax.
+          targets="$(echo "${targets}" | jq -c .)"
+          echo "targets=${targets}" >> "$GITHUB_OUTPUT"
+          echo "## Selected Store Targets" >> "$GITHUB_STEP_SUMMARY"
+          echo "${targets}" | jq -r '.[] | "- \(.store): \(.url)"' >> "$GITHUB_STEP_SUMMARY"
+
+  accessibility-scan:
+    name: A11y Scan - ${{ matrix.target.store }}
+    needs: prepare-matrix
+    runs-on:
+      group: elsevier-standard-runners
+    timeout-minutes: 45
+
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.prepare-matrix.outputs.targets) }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install Playwright browsers
+        run: npx playwright install --with-deps chromium
+
+      - name: Configure AWS credentials (regionalecom account)
+        uses: aws-actions/configure-aws-credentials@254c19bd240aabef8777f48595e9d2d7b972184b
+        with:
+          role-to-assume: arn:aws:iam::393008700058:role/stellar_gha_runner
+          role-session-name: ${{ github.run_id }}-a11y-${{ matrix.target.store }}-bs-creds
+          aws-region: eu-west-1
+          audience: StellarServiceAccount
+
+      - name: Get BrowserStack credentials from AWS SSM
+        id: get_bs_credentials
+        uses: elsevier-centraltechnology/cortex-ci-cd-actions/get-ssm-parameter@547957dc8bc165a8f3f60aee5e9c3593763f5a49 # 1.5.0
+        with:
+          ssm-parameter-paths: '/regionalecom/dev/jenkins/browserstack_username,/regionalecom/dev/jenkins/browserstack_access_key'
+
+      - name: Prepare scan inputs
+        shell: bash
+        run: |
+          mkdir -p target/a11y-scanner target/a11y-axe target/a11y-pa11y
+          echo "Scanning store: ${{ matrix.target.store }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "URL: ${{ matrix.target.url }}" >> "$GITHUB_STEP_SUMMARY"
+          curl -fsSL "${{ matrix.target.url }}" -o "target/a11y-scanner/${{ matrix.target.store }}.html"
+
+      - name: Run axe scanner
+        id: run_axe
+        shell: bash
+        run: |
+          set +e
+          node scripts/a11y/axe-url-scan.cjs \
+            --url "${{ matrix.target.url }}" \
+            --store "${{ matrix.target.store }}" \
+            --output-dir "target/a11y-axe"
+          axe_exit=$?
+          set -e
+
+          echo "exit_code=${axe_exit}" >> "$GITHUB_OUTPUT"
+
+          if [[ -f "target/a11y-axe/axe-${{ matrix.target.store }}-results.json" ]]; then
+            results_file="target/a11y-axe/axe-${{ matrix.target.store }}-results.json"
+            violations=$(jq '.violations | length' "$results_file")
+            passes=$(jq '.passes | length' "$results_file")
+            incomplete=$(jq '.incomplete | length' "$results_file")
+
+            echo "### Axe summary - ${{ matrix.target.store }}" >> "$GITHUB_STEP_SUMMARY"
+            echo "- Violations: ${violations}" >> "$GITHUB_STEP_SUMMARY"
+            echo "- Passes: ${passes}" >> "$GITHUB_STEP_SUMMARY"
+            echo "- Incomplete: ${incomplete}" >> "$GITHUB_STEP_SUMMARY"
+
+            if [[ "$violations" -gt 0 ]]; then
+              echo "" >> "$GITHUB_STEP_SUMMARY"
+              echo "Axe violation details:" >> "$GITHUB_STEP_SUMMARY"
+              echo "" >> "$GITHUB_STEP_SUMMARY"
+              echo "| Rule | Impact | Nodes | Help | Learn more | Targets |" >> "$GITHUB_STEP_SUMMARY"
+              echo "|---|---|---:|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
+              jq -r '
+                .violations[]
+                | [
+                    (.id // "n/a"),
+                    (.impact // "unknown"),
+                    ((.nodes | length) | tostring),
+                    (.help // "n/a"),
+                    (.helpUrl // "n/a"),
+                    ((.nodes | map((.target // []) | join(" > ")) | unique | .[0:3] | join(" ; ")) // "n/a")
+                  ]
+                | @tsv
+              ' "$results_file" | while IFS=$'\t' read -r rule impact nodes help help_url targets; do
+                rule="${rule//|/\\|}"
+                impact="${impact//|/\\|}"
+                nodes="${nodes//|/\\|}"
+                help="${help//|/\\|}"
+                help_url="${help_url//|/\\|}"
+                targets="${targets//|/\\|}"
+
+                # Keep summary readable by trimming very long text fields.
+                if [[ ${#help} -gt 140 ]]; then
+                  help="${help:0:137}..."
+                fi
+                if [[ ${#targets} -gt 220 ]]; then
+                  targets="${targets:0:217}..."
+                fi
+
+                echo "| ${rule} | ${impact} | ${nodes} | ${help} | ${help_url} | ${targets} |" >> "$GITHUB_STEP_SUMMARY"
+              done
+            fi
+          fi
+
+          if [[ -f "target/a11y-axe/axe-${{ matrix.target.store }}-error.log" ]]; then
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "Axe scanner error log (first 40 lines):" >> "$GITHUB_STEP_SUMMARY"
+            sed -n '1,40p' "target/a11y-axe/axe-${{ matrix.target.store }}-error.log" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Run Pa11y scanner
+        id: run_pa11y
+        shell: bash
+        run: |
+          pa11y_json="target/a11y-pa11y/pa11y-${{ matrix.target.store }}.json"
+          pa11y_log="target/a11y-pa11y/pa11y-${{ matrix.target.store }}.log"
+
+          set +e
+          npx --yes pa11y "${{ matrix.target.url }}" \
+            --runner axe \
+            --standard WCAG2AA \
+            --include-warnings \
+            --include-notices \
+            --reporter json \
+            --timeout 120000 > "${pa11y_json}" 2> "${pa11y_log}"
+          pa11y_exit=$?
+          set -e
+
+          echo "exit_code=${pa11y_exit}" >> "$GITHUB_OUTPUT"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "### Pa11y summary - ${{ matrix.target.store }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Exit code: ${pa11y_exit}" >> "$GITHUB_STEP_SUMMARY"
+
+          if [[ -s "${pa11y_json}" ]]; then
+            total=$(jq 'length' "${pa11y_json}" 2>/dev/null || echo 0)
+            errors=$(jq '[.[] | select(.type == "error")] | length' "${pa11y_json}" 2>/dev/null || echo 0)
+            warnings=$(jq '[.[] | select(.type == "warning")] | length' "${pa11y_json}" 2>/dev/null || echo 0)
+            notices=$(jq '[.[] | select(.type == "notice")] | length' "${pa11y_json}" 2>/dev/null || echo 0)
+
+            echo "- Total issues: ${total}" >> "$GITHUB_STEP_SUMMARY"
+            echo "- Severity counts: error=${errors}, warning=${warnings}, notice=${notices}" >> "$GITHUB_STEP_SUMMARY"
+
+            if [[ "$total" -gt 0 ]]; then
+              echo "" >> "$GITHUB_STEP_SUMMARY"
+              echo "Pa11y issue details (top 20):" >> "$GITHUB_STEP_SUMMARY"
+              echo "" >> "$GITHUB_STEP_SUMMARY"
+              echo "| Type | Rule | Message | Selector | Context |" >> "$GITHUB_STEP_SUMMARY"
+              echo "|---|---|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
+
+              jq -r '.[0:20][] | [(.type // "n/a"), (.code // "n/a"), (.message // "n/a"), (.selector // "n/a"), (.context // "n/a")] | @tsv' "${pa11y_json}" \
+                | while IFS=$'\t' read -r type code message selector context; do
+                    type="${type//|/\\|}"
+                    code="${code//|/\\|}"
+                    message="${message//$'\n'/ }"
+                    message="${message//|/\\|}"
+                    selector="${selector//|/\\|}"
+                    context="${context//$'\n'/ }"
+                    context="${context//|/\\|}"
+
+                    if [[ ${#message} -gt 130 ]]; then
+                      message="${message:0:127}..."
+                    fi
+                    if [[ ${#selector} -gt 90 ]]; then
+                      selector="${selector:0:87}..."
+                    fi
+                    if [[ ${#context} -gt 140 ]]; then
+                      context="${context:0:137}..."
+                    fi
+
+                    echo "| ${type} | ${code} | ${message} | ${selector} | ${context} |" >> "$GITHUB_STEP_SUMMARY"
+                  done
+            fi
+          fi
+
+          if [[ -s "${pa11y_log}" ]]; then
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "Pa11y log tail (last 20 lines):" >> "$GITHUB_STEP_SUMMARY"
+            echo '```text' >> "$GITHUB_STEP_SUMMARY"
+            tail -20 "${pa11y_log}" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Run BrowserStack Accessibility DevTools scanner
+        id: run_bs_scanner
+        env:
+          BROWSERSTACK_USERNAME: ${{ steps.get_bs_credentials.outputs.browserstack_username }}
+          BROWSERSTACK_ACCESS_KEY: ${{ steps.get_bs_credentials.outputs.browserstack_access_key }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "::add-mask::${{ steps.get_bs_credentials.outputs.browserstack_username }}"
+          echo "::add-mask::${{ steps.get_bs_credentials.outputs.browserstack_access_key }}"
+
+          non_strict_flag=""
+          if [[ "${{ inputs.scannerNonStrict }}" == "true" ]]; then
+            non_strict_flag="--non-strict"
+          fi
+
+          scanner_log="bs-a11y-scanner-${{ matrix.target.store }}.log"
+          scanner_json="target/a11y-scanner/bs-a11y-scanner-${{ matrix.target.store }}.json"
+
+          set +e
+          npx --yes @browserstack/accessibility-devtools \
+            --include "target/a11y-scanner/${{ matrix.target.store }}.html" \
+            --format json \
+            --output "${scanner_json}" \
+            ${non_strict_flag} 2>&1 | tee "bs-a11y-scanner-${{ matrix.target.store }}.log"
+          scanner_exit=${PIPESTATUS[0]}
+          set -e
+
+          echo "exit_code=${scanner_exit}" >> "$GITHUB_OUTPUT"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "### BrowserStack scanner summary - ${{ matrix.target.store }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Exit code: ${scanner_exit}" >> "$GITHUB_STEP_SUMMARY"
+
+          if [[ -f "${scanner_json}" ]]; then
+            files_scanned=$(jq -r '.summary.files_scanned // 0' "${scanner_json}")
+            files_with_issues=$(jq -r '.summary.files_with_issues // 0' "${scanner_json}")
+            total_issues=$(jq -r '.summary.total_issues // 0' "${scanner_json}")
+            error_count=$(jq -r '.summary.count_by_severity.error // 0' "${scanner_json}")
+            warn_count=$(jq -r '.summary.count_by_severity.warn // 0' "${scanner_json}")
+            info_count=$(jq -r '.summary.count_by_severity.info // 0' "${scanner_json}")
+
+            echo "- Files scanned: ${files_scanned}" >> "$GITHUB_STEP_SUMMARY"
+            echo "- Files with issues: ${files_with_issues}" >> "$GITHUB_STEP_SUMMARY"
+            echo "- Total issues: ${total_issues}" >> "$GITHUB_STEP_SUMMARY"
+            echo "- Severity counts: error=${error_count}, warn=${warn_count}, info=${info_count}" >> "$GITHUB_STEP_SUMMARY"
+
+            if [[ "$total_issues" -gt 0 ]]; then
+              echo "" >> "$GITHUB_STEP_SUMMARY"
+              echo "BrowserStack issue details:" >> "$GITHUB_STEP_SUMMARY"
+              echo "" >> "$GITHUB_STEP_SUMMARY"
+              echo "| Severity | Rule | Message | File | Location(s) | Suggestion |" >> "$GITHUB_STEP_SUMMARY"
+              echo "|---|---|---|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
+
+              jq -r '
+                .data[]? as $fileEntry
+                | ($fileEntry.file_path // "n/a") as $filePath
+                | ($fileEntry.aggregated_results // [])[]?
+                | [
+                    (.severity // "n/a"),
+                    (.rule_id // "n/a"),
+                    (.message // "n/a"),
+                    $filePath,
+                    ((.rule_issues // [])
+                      | map((.location.start.line // 0 | tostring) + ":" + (.location.start.column // 0 | tostring))
+                      | unique
+                      | .[0:3]
+                      | join(", ")
+                    ),
+                    (.suggestion // "n/a")
+                  ]
+                | @tsv
+              ' "${scanner_json}" | while IFS=$'\t' read -r severity rule message file_path locations suggestion; do
+                severity="${severity//|/\\|}"
+                rule="${rule//|/\\|}"
+                message="${message//$'\n'/ }"
+                message="${message//|/\\|}"
+                file_path="${file_path//|/\\|}"
+                locations="${locations//|/\\|}"
+                suggestion="${suggestion//$'\n'/ }"
+                suggestion="${suggestion//|/\\|}"
+
+                if [[ ${#message} -gt 120 ]]; then
+                  message="${message:0:117}..."
+                fi
+                if [[ ${#file_path} -gt 70 ]]; then
+                  file_path="...${file_path: -67}"
+                fi
+                if [[ ${#suggestion} -gt 160 ]]; then
+                  suggestion="${suggestion:0:157}..."
+                fi
+
+                echo "| ${severity} | ${rule} | ${message} | ${file_path} | ${locations:-n/a} | ${suggestion} |" >> "$GITHUB_STEP_SUMMARY"
+              done
+            fi
+          fi
+
+          if [[ -f "${scanner_log}" ]]; then
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "BrowserStack scanner log tail (last 30 lines):" >> "$GITHUB_STEP_SUMMARY"
+            echo '```text' >> "$GITHUB_STEP_SUMMARY"
+            tail -30 "${scanner_log}" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Run Lighthouse accessibility scan
+        id: run_lighthouse
+        shell: bash
+        run: |
+          lh_output_base="target/a11y-scanner/lighthouse-${{ matrix.target.store }}"
+          lh_json="${lh_output_base}.report.json"
+          lh_html="${lh_output_base}.report.html"
+          lh_log="target/a11y-scanner/lighthouse-${{ matrix.target.store }}.log"
+
+          chrome_path=""
+
+          # Prefer Playwright-managed Chromium when available.
+          pw_path=$(node -e 'try { const { chromium } = require("@playwright/test"); console.log(chromium.executablePath() || ""); } catch (e) { console.log(""); }')
+          if [[ -n "${pw_path}" && -x "${pw_path}" ]]; then
+            chrome_path="${pw_path}"
+          fi
+
+          # Fallbacks for runner-provided Chrome/Chromium binaries.
+          if [[ -z "${chrome_path}" ]]; then
+            for candidate in \
+              "/usr/bin/google-chrome" \
+              "/usr/bin/chromium-browser" \
+              "/usr/bin/chromium"; do
+              if [[ -x "${candidate}" ]]; then
+                chrome_path="${candidate}"
+                break
+              fi
+            done
+          fi
+
+          if [[ -z "${chrome_path}" ]]; then
+            chrome_path=$(command -v google-chrome || command -v chromium-browser || command -v chromium || true)
+          fi
+
+          echo "- Resolved Chrome path: ${chrome_path:-<empty>}" >> "$GITHUB_STEP_SUMMARY"
+
+          if [[ -z "${chrome_path}" || ! -x "${chrome_path}" ]]; then
+            echo "exit_code=1" >> "$GITHUB_OUTPUT"
+            echo "score=0" >> "$GITHUB_OUTPUT"
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "### Lighthouse summary - ${{ matrix.target.store }}" >> "$GITHUB_STEP_SUMMARY"
+            echo "- Exit code: 1" >> "$GITHUB_STEP_SUMMARY"
+            echo "- No valid Chrome executable found for Lighthouse." >> "$GITHUB_STEP_SUMMARY"
+            echo "- Checked Playwright Chromium plus common runner paths (/usr/bin/google-chrome, chromium-browser, chromium)." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          export CHROME_PATH="${chrome_path}"
+
+          set +e
+          npx --yes lighthouse "${{ matrix.target.url }}" \
+            --only-categories=accessibility \
+            --quiet \
+            --chrome-path="${CHROME_PATH}" \
+            --chrome-flags="--headless --no-sandbox --disable-dev-shm-usage" \
+            --output=json \
+            --output=html \
+            --output-path="${lh_output_base}" > "${lh_log}" 2>&1
+          lh_exit=$?
+          set -e
+
+          echo "exit_code=${lh_exit}" >> "$GITHUB_OUTPUT"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "### Lighthouse summary - ${{ matrix.target.store }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Exit code: ${lh_exit}" >> "$GITHUB_STEP_SUMMARY"
+
+          if [[ -f "${lh_json}" ]]; then
+            score=$(jq -r '.categories.accessibility.score // empty' "${lh_json}")
+            if [[ -n "${score}" ]]; then
+              score_100=$(jq -r '(.categories.accessibility.score * 100 | floor)' "${lh_json}")
+              echo "score=${score_100}" >> "$GITHUB_OUTPUT"
+              echo "- Accessibility score: ${score_100}/100" >> "$GITHUB_STEP_SUMMARY"
+              echo "- Minimum required (strict mode): ${{ inputs.lighthouseMinScore }}" >> "$GITHUB_STEP_SUMMARY"
+
+              echo "" >> "$GITHUB_STEP_SUMMARY"
+              echo "Lighthouse failing audits (top 15):" >> "$GITHUB_STEP_SUMMARY"
+              echo "" >> "$GITHUB_STEP_SUMMARY"
+              echo "| Audit | Score | Display mode | Description |" >> "$GITHUB_STEP_SUMMARY"
+              echo "|---|---:|---|---|" >> "$GITHUB_STEP_SUMMARY"
+
+              jq -r '
+                .audits
+                | to_entries[]
+                | select(
+                    (
+                      ((.value.scoreDisplayMode // "") == "binary" or
+                       (.value.scoreDisplayMode // "") == "manual") and
+                      ((.value.score // 1) < 1)
+                    )
+                  )
+                | [
+                    (.value.title // .key),
+                    ((.value.score // 0) * 100 | floor | tostring),
+                    (.value.scoreDisplayMode // "n/a"),
+                    (.value.description // "n/a")
+                  ]
+                | @tsv
+              ' "${lh_json}" | awk 'NR<=15' | while IFS=$'\t' read -r title a_score mode desc; do
+                title="${title//|/\\|}"
+                mode="${mode//|/\\|}"
+                desc="${desc//$'\n'/ }"
+                desc="${desc//|/\\|}"
+                if [[ ${#desc} -gt 180 ]]; then
+                  desc="${desc:0:177}..."
+                fi
+                echo "| ${title} | ${a_score} | ${mode} | ${desc} |" >> "$GITHUB_STEP_SUMMARY"
+              done
+            else
+              echo "score=0" >> "$GITHUB_OUTPUT"
+              echo "- Could not parse Lighthouse accessibility score." >> "$GITHUB_STEP_SUMMARY"
+            fi
+          else
+            echo "score=0" >> "$GITHUB_OUTPUT"
+            echo "- Lighthouse JSON report was not generated." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          if [[ -s "${lh_log}" ]]; then
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "Lighthouse log tail (last 30 lines):" >> "$GITHUB_STEP_SUMMARY"
+            echo '```text' >> "$GITHUB_STEP_SUMMARY"
+            tail -30 "${lh_log}" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Evaluate strictness settings
+        shell: bash
+        run: |
+          final_exit=0
+
+          if [[ "${{ inputs.axeNonStrict }}" != "true" && "${{ steps.run_axe.outputs.exit_code }}" != "0" ]]; then
+            echo "Axe strict mode enabled and violations/errors were found." >> "$GITHUB_STEP_SUMMARY"
+            final_exit=1
+          else
+            echo "Axe non-strict mode or no violations." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          if [[ "${{ inputs.pa11yNonStrict }}" != "true" && "${{ steps.run_pa11y.outputs.exit_code }}" != "0" ]]; then
+            echo "Pa11y strict mode enabled and violations/errors were found." >> "$GITHUB_STEP_SUMMARY"
+            final_exit=1
+          else
+            echo "Pa11y non-strict mode or no violations." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          if [[ "${{ inputs.lighthouseNonStrict }}" != "true" ]]; then
+            if [[ "${{ steps.run_lighthouse.outputs.exit_code }}" != "0" ]]; then
+              echo "Lighthouse strict mode enabled and scan failed to execute." >> "$GITHUB_STEP_SUMMARY"
+              final_exit=1
+            elif [[ "${{ steps.run_lighthouse.outputs.score }}" -lt "${{ inputs.lighthouseMinScore }}" ]]; then
+              echo "Lighthouse strict mode enabled and score (${{ steps.run_lighthouse.outputs.score }}) is below threshold (${{ inputs.lighthouseMinScore }})." >> "$GITHUB_STEP_SUMMARY"
+              final_exit=1
+            else
+              echo "Lighthouse strict mode enabled and score passed threshold." >> "$GITHUB_STEP_SUMMARY"
+            fi
+          else
+            echo "Lighthouse non-strict mode or threshold not enforced." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          if [[ "${{ inputs.scannerNonStrict }}" != "true" && "${{ steps.run_bs_scanner.outputs.exit_code }}" != "0" ]]; then
+            echo "BrowserStack scanner strict mode enabled and violations/errors were found." >> "$GITHUB_STEP_SUMMARY"
+            final_exit=1
+          else
+            echo "BrowserStack scanner non-strict mode or no violations." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          exit ${final_exit}
+
+      - name: Prepend combined scanner scoreboard
+        if: always()
+        shell: bash
+        run: |
+          store="${{ matrix.target.store }}"
+
+          axe_file="target/a11y-axe/axe-${store}-results.json"
+          bs_file="target/a11y-scanner/bs-a11y-scanner-${store}.json"
+          pa11y_file="target/a11y-pa11y/pa11y-${store}.json"
+          lh_file="target/a11y-scanner/lighthouse-${store}.report.json"
+
+          axe_violations="n/a"
+          bs_issues="n/a"
+          pa11y_issues="n/a"
+          lh_score="n/a"
+
+          if [[ -f "${axe_file}" ]]; then
+            axe_violations=$(jq -r '.violations | length' "${axe_file}" 2>/dev/null || echo "n/a")
+          fi
+          if [[ -f "${bs_file}" ]]; then
+            bs_issues=$(jq -r '.summary.total_issues // 0' "${bs_file}" 2>/dev/null || echo "n/a")
+          fi
+          if [[ -f "${pa11y_file}" ]]; then
+            pa11y_issues=$(jq -r 'length' "${pa11y_file}" 2>/dev/null || echo "n/a")
+          fi
+          if [[ -f "${lh_file}" ]]; then
+            lh_score=$(jq -r '(.categories.accessibility.score * 100 | floor)' "${lh_file}" 2>/dev/null || echo "n/a")
+          fi
+
+          axe_exit="${{ steps.run_axe.outputs.exit_code }}"
+          bs_exit="${{ steps.run_bs_scanner.outputs.exit_code }}"
+          pa11y_exit="${{ steps.run_pa11y.outputs.exit_code }}"
+          lh_exit="${{ steps.run_lighthouse.outputs.exit_code }}"
+
+          axe_mode="non-strict"
+          bs_mode="non-strict"
+          pa11y_mode="non-strict"
+          lh_mode="non-strict"
+
+          if [[ "${{ inputs.axeNonStrict }}" != "true" ]]; then axe_mode="strict"; fi
+          if [[ "${{ inputs.scannerNonStrict }}" != "true" ]]; then bs_mode="strict"; fi
+          if [[ "${{ inputs.pa11yNonStrict }}" != "true" ]]; then pa11y_mode="strict"; fi
+          if [[ "${{ inputs.lighthouseNonStrict }}" != "true" ]]; then lh_mode="strict"; fi
+
+          axe_status="PASS"
+          if [[ "${axe_exit}" != "0" ]]; then
+            if [[ "${axe_mode}" == "strict" ]]; then axe_status="FAIL"; else axe_status="WARN"; fi
+          fi
+
+          bs_status="PASS"
+          if [[ "${bs_exit}" != "0" ]]; then
+            if [[ "${bs_mode}" == "strict" ]]; then bs_status="FAIL"; else bs_status="WARN"; fi
+          fi
+
+          pa11y_status="PASS"
+          if [[ "${pa11y_exit}" != "0" ]]; then
+            if [[ "${pa11y_mode}" == "strict" ]]; then pa11y_status="FAIL"; else pa11y_status="WARN"; fi
+          fi
+
+          lh_status="PASS"
+          min_lh_score="${{ inputs.lighthouseMinScore }}"
+          if [[ "${lh_exit}" != "0" ]]; then
+            if [[ "${lh_mode}" == "strict" ]]; then lh_status="FAIL"; else lh_status="WARN"; fi
+          elif [[ "${lh_score}" != "n/a" && "${lh_score}" -lt "${min_lh_score}" ]]; then
+            if [[ "${lh_mode}" == "strict" ]]; then lh_status="FAIL"; else lh_status="WARN"; fi
+          fi
+
+          overall_status="PASS"
+          for s in "$axe_status" "$bs_status" "$pa11y_status" "$lh_status"; do
+            if [[ "$s" == "FAIL" ]]; then
+              overall_status="FAIL"
+              break
+            fi
+            if [[ "$s" == "WARN" && "$overall_status" != "FAIL" ]]; then
+              overall_status="WARN"
+            fi
+          done
+
+          existing_summary=$(mktemp)
+          if [[ -f "$GITHUB_STEP_SUMMARY" ]]; then
+            cp "$GITHUB_STEP_SUMMARY" "$existing_summary"
+          else
+            : > "$existing_summary"
+          fi
+
+          {
+            echo "## Combined Scanner Scoreboard - ${store}"
+            echo ""
+            echo "| Scanner | Metric | Exit code | Mode | Status |"
+            echo "|---|---|---:|---|---|"
+            echo "| Axe | violations=${axe_violations} | ${axe_exit:-n/a} | ${axe_mode} | ${axe_status} |"
+            echo "| BrowserStack | total_issues=${bs_issues} | ${bs_exit:-n/a} | ${bs_mode} | ${bs_status} |"
+            echo "| Pa11y | total_issues=${pa11y_issues} | ${pa11y_exit:-n/a} | ${pa11y_mode} | ${pa11y_status} |"
+            echo "| Lighthouse | score=${lh_score}/100 (min=${min_lh_score}) | ${lh_exit:-n/a} | ${lh_mode} | ${lh_status} |"
+            echo "| Overall | scanners=4 | n/a | mixed | ${overall_status} |"
+            echo ""
+            cat "$existing_summary"
+          } > "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload accessibility outputs
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: accessibility-${{ matrix.target.store }}-${{ github.run_id }}
+          path: |
+            target/a11y-scanner/*.html
+            target/a11y-scanner/*.json
+            target/a11y-scanner/*.log
+            target/a11y-axe/*
+            target/a11y-pa11y/*
+            bs-a11y-scanner-${{ matrix.target.store }}.log
+          if-no-files-found: warn

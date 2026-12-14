@@ -1,0 +1,428 @@
+name: Automation Tests - Global - Playwright/TS - BrowserStack
+
+on:
+  # schedule:
+  #   - cron: '00 18 * * 1-5'    # 18:00 UTC Mon–Fri → global smoke / STAGING / ALL
+  #   - cron: '00 21 * * 1-5'    # 21:00 UTC Mon–Fri → global regression / STAGING / ALL
+
+  workflow_dispatch:
+    inputs:
+      testEnv:
+        description: "Environment"
+        required: true
+        type: choice
+        default: STAGING
+        options:
+          - STAGING
+          - PROD
+      testSet:
+        description: "Test set to run in parallel"
+        required: true
+        type: choice
+        default: SMOKE
+        options:
+          - SMOKE
+          - REGRESSION
+      region:
+        description: "Store to run (SPAIN only has REGRESSION tests)"
+        required: true
+        type: choice
+        default: ALL
+        options:
+          - ALL
+          - GLOBAL
+          - SPAIN
+      browser:
+        description: "Platform/Browser to run on"
+        required: true
+        type: choice
+        default: win-chrome
+        options:
+          - win-chrome
+          - win-firefox
+          - win-edge
+          - osx-safari
+          - ios-safari
+          - android-chrome
+
+permissions:
+  id-token: write
+  contents: read
+  pages: write
+  pull-requests: write
+  checks: write
+
+jobs:
+  prepare:
+    name: Prepare testset matrix
+    runs-on: elsevier-standard-runners
+    timeout-minutes: 5
+    outputs:
+      groups: ${{ steps.set-matrix.outputs.groups }}
+      test-env: ${{ steps.set-matrix.outputs.test_env }}
+      test-set: ${{ steps.set-matrix.outputs.test_set }}
+    steps:
+      - name: Set testset matrix groups
+        id: set-matrix
+        shell: bash
+        run: |
+          # Scheduled runs have no inputs: 21:00 UTC → regression, otherwise smoke
+          if [[ -z "${{ inputs.testSet }}" ]]; then
+            test_env="STAGING"
+            region="ALL"
+            if [[ "$(date -u +%H)" == "21" ]]; then
+              test_set="REGRESSION"
+            else
+              test_set="SMOKE"
+            fi
+          else
+            test_env="${{ inputs.testEnv }}"
+            test_set="${{ inputs.testSet }}"
+            region="${{ inputs.region }}"
+          fi
+
+          if [[ "$test_set" == "SMOKE" ]]; then
+            groups='[
+              "GLOBAL_GLOBAL-SMOKE-'$test_env'"
+            ]'
+
+          elif [[ "$test_set" == "REGRESSION" ]]; then
+            groups='[
+              "GLOBAL_GLOBAL-REGRESSION-'$test_env'",
+              "GLOBAL_SPAIN-REGRESSION-'$test_env'"
+            ]'
+
+          else
+            echo "❌ Invalid testSet=$test_set"
+            exit 1
+          fi
+
+          if [[ "$region" == "ALL" ]]; then
+            echo "groups=$(echo "$groups" | jq -c .)" >> "$GITHUB_OUTPUT"
+          else
+            selected=$(echo "$groups" | jq -c --arg region "$region" '[.[] | select(contains("_" + $region + "-"))]')
+            if [[ "$selected" == "[]" ]]; then
+              echo "❌ No groups matched region=$region for testSet=$test_set and testEnv=$test_env"
+              exit 1
+            fi
+            echo "groups=${selected}" >> "$GITHUB_OUTPUT"
+          fi
+
+          echo "test_env=${test_env}" >> "$GITHUB_OUTPUT"
+          echo "test_set=${test_set}" >> "$GITHUB_OUTPUT"
+
+  e2e:
+    name: Run BS E2E tests - ${{ matrix.group }}
+    needs: prepare
+    runs-on:
+      group: elsevier-standard-runners
+    timeout-minutes: 120
+
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ${{ fromJSON(needs.prepare.outputs.groups) }}
+
+    env:
+      APP: global
+      TEST_ENV: ${{ inputs.testEnv || 'STAGING' }}
+
+    steps:
+      - name: Resolve TEST_ENV from matrix group (scheduled runs)
+        if: github.event_name == 'schedule'
+        shell: bash
+        run: |
+          # Extract the last segment after the final '-' e.g. GLOBAL_GLOBAL-SMOKE-STAGING → STAGING
+          resolved_env="${{ matrix.group }}"
+          resolved_env="${resolved_env##*-}"
+          echo "TEST_ENV=${resolved_env}" >> "$GITHUB_ENV"
+
+      - name: Resolve grep pattern and URL from matrix group
+        shell: bash
+        run: |
+          group="${{ matrix.group }}"
+
+          # Extract env from group (last segment)
+          env_segment="${group##*-}"
+
+          # Extract store from group: GLOBAL_SPAIN-REGRESSION-PROD → SPAIN
+          build_tag="${group#GLOBAL_}"
+          store="${build_tag%%-*}"
+
+          # Resolve URL from store + env
+          case "$store" in
+            SPAIN)
+              case "$env_segment" in
+                UAT)     url="https://shop-es.dev.webpresence.elsevier.com" ;;
+                STAGING) url="https://shop-es.staging.webpresence.elsevier.com" ;;
+                PROD)    url="https://tienda.elsevier.com" ;;
+                *)       url="${{ secrets.BASE_URL }}" ;;
+              esac
+              ;;
+            *)
+              case "$env_segment" in
+                UAT)     url="https://shop.dev.webpresence.elsevier.com" ;;
+                STAGING) url="https://shop.staging.webpresence.elsevier.com" ;;
+                PROD)    url="https://shop.elsevier.com" ;;
+                *)       url="${{ secrets.BASE_URL }}" ;;
+              esac
+              ;;
+          esac
+          echo "URL=${url}" >> "$GITHUB_ENV"
+
+          # Resolve grep pattern from group — tags: @GlobalSmoke, @GlobalRegression, @SpainRegression
+          case "$group" in
+            GLOBAL_GLOBAL-SMOKE-*)       pattern="@GlobalSmoke" ;;
+            GLOBAL_GLOBAL-REGRESSION-*)  pattern="@GlobalRegression" ;;
+            GLOBAL_SPAIN-REGRESSION-*)   pattern="@SpainRegression" ;;
+            *)
+              echo "❌ No grep pattern for group=$group"
+              exit 1
+              ;;
+          esac
+          echo "GREP_PATTERN=${pattern}" >> "$GITHUB_ENV"
+
+          # Used by scripts/setup-browserstack-config.js to name the BrowserStack build
+          echo "BUILD_TAG=${build_tag}" >> "$GITHUB_ENV"
+
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install Playwright browsers
+        run: npx playwright install --with-deps chromium
+
+      - name: Configure AWS credentials (regionalecom account)
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
+        with:
+          role-to-assume: arn:aws:iam::393008700058:role/stellar_gha_runner
+          role-session-name: ${{ github.run_id }}-playwright-bs-${{ matrix.group }}
+          aws-region: eu-west-1
+          audience: StellarServiceAccount
+
+      - name: Get BrowserStack credentials from AWS SSM
+        id: get_bs_credentials
+        uses: elsevier-centraltechnology/cortex-ci-cd-actions/get-ssm-parameter@547957dc8bc165a8f3f60aee5e9c3593763f5a49 # 1.5.0
+        with:
+          ssm-parameter-paths: "/regionalecom/dev/jenkins/browserstack_username,/regionalecom/dev/jenkins/browserstack_access_key"
+
+      - name: Setup BrowserStack environment variables
+        shell: bash
+        run: |
+          echo "::add-mask::${{ steps.get_bs_credentials.outputs.browserstack_username }}"
+          echo "::add-mask::${{ steps.get_bs_credentials.outputs.browserstack_access_key }}"
+          echo "BROWSERSTACK_USERNAME=${{ steps.get_bs_credentials.outputs.browserstack_username }}" >> "$GITHUB_ENV"
+          echo "BROWSERSTACK_ACCESS_KEY=${{ steps.get_bs_credentials.outputs.browserstack_access_key }}" >> "$GITHUB_ENV"
+          echo "BROWSERSTACK_LOCAL_IDENTIFIER=${{ github.run_id }}-${{ matrix.group }}" >> "$GITHUB_ENV"
+          echo "BROWSERSTACK_CAPTURE_LOGS=true" >> "$GITHUB_ENV"
+          echo "BUILD_NUMBER=${{ github.run_number }}" >> "$GITHUB_ENV"
+
+      - name: Run Playwright tests on BrowserStack
+        shell: bash
+        env:
+          BROWSERSTACK_USERNAME: ${{ steps.get_bs_credentials.outputs.browserstack_username }}
+          BROWSERSTACK_ACCESS_KEY: ${{ steps.get_bs_credentials.outputs.browserstack_access_key }}
+          BROWSERSTACK_LOCAL: 'true'
+          CONSUMER_KEY_GLOBAL_DEV: ${{ secrets.CONSUMER_KEY_GLOBAL_DEV }}
+          CONSUMER_SECRET_GLOBAL_DEV: ${{ secrets.CONSUMER_SECRET_GLOBAL_DEV }}
+          ACCESS_TOKEN_GLOBAL_DEV: ${{ secrets.ACCESS_TOKEN_GLOBAL_DEV }}
+          TOKEN_SECRET_GLOBAL_DEV: ${{ secrets.TOKEN_SECRET_GLOBAL_DEV }}
+          CONSUMER_KEY_GLOBAL_UAT: ${{ secrets.CONSUMER_KEY_GLOBAL_UAT }}
+          CONSUMER_SECRET_GLOBAL_UAT: ${{ secrets.CONSUMER_SECRET_GLOBAL_UAT }}
+          ACCESS_TOKEN_GLOBAL_UAT: ${{ secrets.ACCESS_TOKEN_GLOBAL_UAT }}
+          TOKEN_SECRET_GLOBAL_UAT: ${{ secrets.TOKEN_SECRET_GLOBAL_UAT }}
+        run: |
+          APP=global \
+          URL=${{ env.URL }} \
+          ENV=${{ env.TEST_ENV }} \
+          BROWSER=${{ inputs.browser || 'win-chrome' }} \
+          node scripts/setup-browserstack-config.js
+
+          npx browserstack-node-sdk playwright test \
+            --grep "${{ env.GREP_PATTERN }}" \
+            --config playwright.bs.config.ts 2>&1 | tee playwright-output.log
+
+          exit_code=${PIPESTATUS[0]}
+          exit $exit_code
+
+      - name: Test Summary
+        if: always()
+        shell: bash
+        run: |
+          echo "## 🎭 Playwright Results — ${{ matrix.group }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          if [ -f playwright-output.log ]; then
+            # Strip ANSI escape codes for reliable parsing
+            sed -i 's/\x1b\[[0-9;]*[a-zA-Z]//g' playwright-output.log
+            # Extract the summary line (e.g. "2 passed (30s)", "1 failed")
+            summary=$(grep -E "^\s*\d+ (passed|failed|skipped|flaky|interrupted)" playwright-output.log | tail -1 || true)
+            if [ -n "$summary" ]; then
+              echo "**$summary**" >> "$GITHUB_STEP_SUMMARY"
+              echo "" >> "$GITHUB_STEP_SUMMARY"
+            fi
+            # Extract failed test names (lines with ✘ or containing failure markers)
+            failed=$(grep -E "(✘|✗|×|\s+\d+\)|FAILED)" playwright-output.log | head -30 || true)
+            if [ -n "$failed" ]; then
+              echo "<details><summary>❌ Failed Tests</summary>" >> "$GITHUB_STEP_SUMMARY"
+              echo "" >> "$GITHUB_STEP_SUMMARY"
+              echo '```' >> "$GITHUB_STEP_SUMMARY"
+              echo "$failed" >> "$GITHUB_STEP_SUMMARY"
+              echo '```' >> "$GITHUB_STEP_SUMMARY"
+              echo "</details>" >> "$GITHUB_STEP_SUMMARY"
+            fi
+            # Fallback: show tail of log if nothing was parsed
+            if [ -z "$summary" ] && [ -z "$failed" ]; then
+              echo "<details><summary>📋 Raw Output (last 40 lines)</summary>" >> "$GITHUB_STEP_SUMMARY"
+              echo "" >> "$GITHUB_STEP_SUMMARY"
+              echo '```' >> "$GITHUB_STEP_SUMMARY"
+              tail -40 playwright-output.log >> "$GITHUB_STEP_SUMMARY"
+              echo '```' >> "$GITHUB_STEP_SUMMARY"
+              echo "</details>" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          else
+            echo "⚠️ No test output captured (playwright-output.log not found)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload HTML report
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: playwright-report-${{ matrix.group }}
+          path: report/
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: test-results-${{ matrix.group }}
+          path: test-results/
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Publish test results
+        if: always()
+        uses: dorny/test-reporter@d1b5dff021aa968b288b02285a8bf47471c5928a # v3
+        with:
+          name: Playwright Results - ${{ matrix.group }}
+          path: test-results/results.xml
+          reporter: jest-junit
+          fail-on-error: false
+          fail-on-empty: false
+
+      - name: Collect dashboard data
+        if: always()
+        uses: ./.github/actions/collect-dashboard-data
+        with:
+          app: global
+          group: ${{ env.GREP_PATTERN }}
+          env: ${{ env.TEST_ENV }}
+          url: ${{ env.URL }}
+          job-status: ${{ job.status }}
+
+  report:
+    name: Generate Consolidated Report
+    needs:
+      - prepare
+      - e2e
+    if: false # disabled: publish-dashboard.yml now owns GitHub Pages; HTML reports stay as run artifacts
+    runs-on: elsevier-standard-runners
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Download all HTML reports
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
+        with:
+          path: all-reports
+          pattern: playwright-report-*
+          merge-multiple: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '22'
+
+      - name: Generate report index
+        shell: bash
+        env:
+          TEST_ENV: ${{ needs.prepare.outputs.test-env }}
+          TEST_SET: ${{ needs.prepare.outputs.test-set }}
+        run: |
+          mkdir -p site
+          cat > site/index.html <<'EOF'
+          <!doctype html>
+          <html lang="en">
+          <head>
+            <meta charset="utf-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1">
+            <title>Playwright Test Reports</title>
+            <style>
+              body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; margin: 2rem; color: #222; }
+              h1 { margin-bottom: 0.5rem; }
+              .meta { color: #666; margin-bottom: 1.5rem; font-size: 0.9rem; }
+              .reports { list-style: none; padding: 0; }
+              .reports li { margin: 0.5rem 0; }
+              .reports a { text-decoration: none; color: #0366d6; }
+              .reports a:hover { text-decoration: underline; }
+              code { background: #f6f8fa; padding: 0.2rem 0.4rem; border-radius: 3px; font-family: monospace; }
+            </style>
+          </head>
+          <body>
+            <h1>Playwright Test Reports</h1>
+            <div class="meta">
+              <div><strong>Run:</strong> #${{ github.run_number }}</div>
+              <div><strong>App:</strong> <code>global</code></div>
+              <div><strong>Test Set:</strong> <code>${{ env.TEST_SET }}</code></div>
+              <div><strong>Environment:</strong> <code>${{ env.TEST_ENV }}</code></div>
+              <div><strong>Branch:</strong> <code>${{ github.ref_name }}</code></div>
+            </div>
+            <h2>Test Reports</h2>
+            <ul class="reports">
+          EOF
+
+          for dir in all-reports/playwright-report-*/; do
+            if [ -d "$dir" ]; then
+              name=$(basename "$dir" | sed 's/^playwright-report-//')
+              mkdir -p "site/$name"
+              cp -R "$dir"/* "site/$name/"
+              echo "<li><a href=\"$name/index.html\">📊 $name</a></li>" >> site/index.html
+            fi
+          done
+
+          cat >> site/index.html <<'EOF'
+            </ul>
+          </body>
+          </html>
+          EOF
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4
+        with:
+          path: site
+
+  deploy-report:
+    name: Deploy Report to GitHub Pages
+    needs: report
+    if: false # disabled: publish-dashboard.yml now owns GitHub Pages
+    runs-on: elsevier-standard-runners
+    timeout-minutes: 10
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5

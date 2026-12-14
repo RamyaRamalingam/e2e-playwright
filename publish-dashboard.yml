@@ -1,0 +1,121 @@
+name: Publish QE Dashboard
+
+# Rebuilds the stakeholder dashboard (GitHub Pages) after any of the Playwright workflows finishes.
+#
+#   test workflow ──(dashboard-* artifact)──▶ this workflow ──▶ dashboard-data branch (history.json)
+#                                                          └──▶ GitHub Pages (static site)
+#
+# This workflow is the ONLY thing that should deploy to GitHub Pages for this repo.
+
+on:
+  workflow_run:
+    workflows:
+      - "Automation Tests - Global - Playwright/TS - BrowserStack"
+      - "Automation Tests - Regional - Playwright/TS - BrowserStack"
+      - "Automation Tests - IOP - Playwright/TS - BrowserStack"
+      - "Automation Tests - D2R - Playwright/TS - BrowserStack"
+    types: [completed]
+
+  # Redeploy straight away when the dashboard itself changes on main.
+  push:
+    branches: [main]
+    paths:
+      - 'dashboard/**'
+      - 'scripts/dashboard/**'
+      - '.github/workflows/publish-dashboard.yml'
+
+  workflow_dispatch:
+    inputs:
+      lookbackDays:
+        description: "Days of finished runs to (re)scan for results. Artifacts are kept 90 days."
+        required: false
+        default: "30"
+        type: string
+
+permissions:
+  contents: write   # push history.json to the dashboard-data branch
+  actions: read     # list runs and download dashboard-* artifacts
+  pages: write
+  id-token: write
+
+# One publish at a time; the ingest step re-scans recent runs, so a run that was queued behind
+# another (GitHub keeps only the newest pending run) is still picked up.
+concurrency:
+  group: dashboard-publish
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Update data and build site
+    runs-on: elsevier-standard-runners
+    timeout-minutes: 15
+    # Runs started from feature branches are ad-hoc experiments, not store status.
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.head_branch == github.event.repository.default_branch
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '22'
+
+      - name: Check out the dashboard-data branch (creates it on first run)
+        shell: bash
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git ls-remote --exit-code --heads origin dashboard-data >/dev/null 2>&1; then
+            git fetch --no-tags --depth=1 origin dashboard-data
+            git worktree add .data FETCH_HEAD
+          else
+            git worktree add --detach .data
+            git -C .data checkout --orphan dashboard-data
+            git -C .data rm -rf --quiet .
+          fi
+
+      - name: Ingest results from recent runs
+        id: ingest
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          DASHBOARD_BRANCHES: ${{ github.event.repository.default_branch }}
+          LOOKBACK_DAYS: ${{ inputs.lookbackDays || '3' }}
+        run: |
+          node scripts/dashboard/ingest.mjs \
+            --repo "$GITHUB_REPOSITORY" \
+            --history .data/history.json \
+            --lookback-days "$LOOKBACK_DAYS" \
+            --retention-days 120
+
+      - name: Save history to the dashboard-data branch
+        if: steps.ingest.outputs.changed == 'true'
+        working-directory: .data
+        shell: bash
+        run: |
+          git add history.json
+          git commit -m "dashboard: update results (workflow run ${GITHUB_RUN_ID})"
+          git push origin HEAD:dashboard-data
+
+      - name: Build site
+        shell: bash
+        run: node scripts/dashboard/build-site.mjs --history .data/history.json --out site
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4
+        with:
+          path: site
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    runs-on: elsevier-standard-runners
+    timeout-minutes: 10
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5

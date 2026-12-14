@@ -1,0 +1,6 @@
+{
+  "Capture_the_yearly_checkout_adobe_tags_for_USD__USD_ADOBE.txt": {
+    "events": ["scCheckout"],
+    "urlParts": ["evar75",";drs:PSCDRAI-USD-LP-12-MONTHLY", "drs:checkout:billing:usd"]
+  }
+}
